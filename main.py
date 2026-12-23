@@ -33,8 +33,8 @@ log = logging.getLogger("SPIXDON")
 # ============================================================
 
 BOT_TOKEN = '8951446536:AAFLEqe9heiyH-B3j9hub4dhO50azduV7m4'
-API_ID = 21124241
-API_HASH = 'b7ddce3d3683f54be788fddae73fa468'
+API_ID = 37778792
+API_HASH = 'ce64c8b70830a85e613a0106aebeacc0'
 OWNER_ID = 8612511640
 
 CHANNEL_1 = ""
