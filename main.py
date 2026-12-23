@@ -132,9 +132,7 @@ def _load_apis():
     if not apis:
         # seed defaults
         apis = {
-            "a1": "http://cozy-abundance-production-ea47.up.railway.app/shopify",
-            "a2": "https://bao-production-6dfe.up.railway.app/shopify",
-            "a3": "https://lucid-flow-production-ebd1.up.railway.app/shopify",
+            "a1": "http://144.126.158.37:8200/shopii"
         }
         cfg['apis'] = apis
         _save_config(cfg)
