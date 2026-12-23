@@ -32,7 +32,7 @@ log = logging.getLogger("SPIXDON")
 # CONFIGURATION
 # ============================================================
 
-BOT_TOKEN = '9129831617:AAFDLpBpJobmj2ixZtbaGwTdJ-caATbbglM'
+BOT_TOKEN = '8951446536:AAFLEqe9heiyH-B3j9hub4dhO50azduV7m4'
 API_ID = 21124241
 API_HASH = 'b7ddce3d3683f54be788fddae73fa468'
 OWNER_ID = 8612511640
